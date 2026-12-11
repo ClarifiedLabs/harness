@@ -1400,7 +1400,10 @@ OAuth authentication, but retain explicitly configured `api_key` and
 Provider configs accept an optional `auth` block in place of `api_key` /
 `api_key_env`; when `auth` is present, API-key fields are ignored and there is no
 fallback if auth fails. Supported auth shapes include `token_command`, `oauth2`,
-and `codex_oauth`. Codex terminal refresh failures are cached only in the
+and `codex_oauth`. If a Codex token refresh is rate-limited, the next request
+can retry using the saved credentials. HTTP 401 from the refresh endpoint or
+a recognized rejection of the refresh token (such as `invalid_grant`) requires
+reauthentication. These terminal refresh failures are cached only in the
 failing process and keyed by a digest of the rejected refresh token; they are
 never written into the shared token file. A replica rereads the file before
 returning that cached failure and immediately after a terminal refresh response,

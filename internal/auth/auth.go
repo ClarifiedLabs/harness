@@ -1290,7 +1290,7 @@ func codexRefreshFailureMessage(status int, code, desc string) string {
 }
 
 func codexTerminalRefreshFailure(status int, code string) bool {
-	if status >= 400 && status < 500 {
+	if status == http.StatusUnauthorized {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(code)) {

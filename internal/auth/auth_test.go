@@ -176,6 +176,42 @@ func TestCodexOAuthRefreshReturnsChatGPTHeaders(t *testing.T) {
 	}
 }
 
+func TestCodexOAuthRetriesTransientRefreshFailure(t *testing.T) {
+	for _, status := range []int{http.StatusTooManyRequests, http.StatusBadRequest} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls.Add(1) == 1 {
+					w.WriteHeader(status)
+					return
+				}
+				fmt.Fprint(w, `{"access_token":"new-access","refresh_token":"new-refresh","expires_in":3600}`)
+			}))
+			defer srv.Close()
+
+			path := filepath.Join(t.TempDir(), "codex.json")
+			old := token{AccountID: "account", AccessToken: "expired", RefreshToken: "refresh", Expiry: time.Unix(1, 0)}
+			if err := writeTokenFile(path, old); err != nil {
+				t.Fatal(err)
+			}
+			src, err := NewSource(Config{Type: TypeCodexOAuth, Issuer: srv.URL, TokenFile: path}, Options{Client: srv.Client()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := src.Headers(t.Context()); err == nil {
+				t.Fatal("first refresh unexpectedly succeeded")
+			}
+			headers, err := src.Headers(t.Context())
+			if err != nil {
+				t.Fatalf("refresh after transient HTTP %d: %v", status, err)
+			}
+			if headers["Authorization"] != "Bearer new-access" || calls.Load() != 2 {
+				t.Fatalf("headers=%v refresh calls=%d", headers, calls.Load())
+			}
+		})
+	}
+}
+
 func TestCodexOAuthTerminalRefreshFailureIsProcessLocal(t *testing.T) {
 	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	idToken := testJWT(t, map[string]any{
