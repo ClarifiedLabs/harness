@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,17 +272,28 @@ func TestCodexOAuthTerminalRefreshFailureIsProcessLocal(t *testing.T) {
 	}
 }
 
+// Notify the test when a second source reaches the cancellable lock wait.
+type lockWaitContext struct {
+	context.Context
+	once    sync.Once
+	waiting chan struct{}
+}
+
+func (c *lockWaitContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
+}
+
 func TestCodexOAuthReplicaRefreshRaceAdoptsPeerToken(t *testing.T) {
 	now := time.Date(2026, 7, 26, 12, 0, 0, 0, time.UTC)
 	firstRefreshStarted := make(chan struct{})
-	secondRefreshStarted := make(chan struct{})
-	winnerStored := make(chan struct{})
+	finishRefresh := make(chan struct{})
 	var refreshCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch refreshCalls.Add(1) {
 		case 1:
 			close(firstRefreshStarted)
-			<-secondRefreshStarted
+			<-finishRefresh
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{
 				"access_token":"peer-access",
@@ -288,18 +301,14 @@ func TestCodexOAuthReplicaRefreshRaceAdoptsPeerToken(t *testing.T) {
 				"token_type":"Bearer",
 				"expires_in":3600
 			}`))
-		case 2:
-			close(secondRefreshStarted)
-			<-winnerStored
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"rotated by peer"}`))
 		default:
 			t.Errorf("unexpected refresh request %d", refreshCalls.Load())
 			w.WriteHeader(http.StatusInternalServerError)
 		}
 	}))
 	defer srv.Close()
+	finish := sync.OnceFunc(func() { close(finishRefresh) })
+	defer finish()
 
 	dir := t.TempDir()
 	path := filepath.Join(dir, "codex.json")
@@ -338,17 +347,30 @@ func TestCodexOAuthReplicaRefreshRaceAdoptsPeerToken(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("winner refresh did not start")
 	}
-	loserResult := make(chan headerResult, 1)
-	go func() {
-		headers, err := loser.Headers(context.Background())
-		loserResult <- headerResult{headers: headers, err: err}
-	}()
-
+	startWaiter := func(ctx context.Context) <-chan headerResult {
+		waiting := &lockWaitContext{Context: ctx, waiting: make(chan struct{})}
+		result := make(chan headerResult, 1)
+		go func() { headers, err := loser.Headers(waiting); result <- headerResult{headers, err} }()
+		select {
+		case <-waiting.waiting:
+		case <-time.After(3 * time.Second):
+			t.Fatal("second source did not wait for token rotation")
+		}
+		return result
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	waiter := startWaiter(ctx)
+	cancel()
+	if result := <-waiter; !errors.Is(result.err, context.Canceled) {
+		t.Fatalf("canceled waiter: %v", result.err)
+	}
+	loserResult := startWaiter(t.Context())
+	finish()
 	won := <-winnerResult
 	if won.err != nil {
 		t.Fatalf("winner Headers: %v", won.err)
 	}
-	close(winnerStored)
+
 	lost := <-loserResult
 	if lost.err != nil {
 		t.Fatalf("loser did not adopt peer token: %v", lost.err)
@@ -369,7 +391,7 @@ func TestCodexOAuthReplicaRefreshRaceAdoptsPeerToken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stored.AccessToken != "peer-access" || stored.RefreshToken != "peer-refresh" || refreshCalls.Load() != 2 {
+	if stored.AccessToken != "peer-access" || stored.RefreshToken != "peer-refresh" || refreshCalls.Load() != 1 {
 		t.Fatalf("stored=%+v refresh calls=%d", stored, refreshCalls.Load())
 	}
 }
@@ -467,5 +489,77 @@ func TestOAuthRefreshLoadsAndStoresToken(t *testing.T) {
 	}
 	if stored.AccessToken != "fresh" || stored.RefreshToken != "rt-new" {
 		t.Fatalf("stored token = %+v", stored)
+	}
+}
+
+func TestCodexRecoveryChecksStoredAccount(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.json")
+	cfg := Config{Type: TypeCodexOAuth, TokenFile: path}
+	src, err := NewSource(cfg, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := token{AccessToken: "old", AccountID: "acct"}
+	if err := writeTokenFile(path, old); err != nil {
+		t.Fatal(err)
+	}
+	rejected, err := src.Headers(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer := token{AccessToken: "new", AccountID: "acct"}
+	if err := writeTokenFile(path, peer); err != nil {
+		t.Fatal(err)
+	}
+	headers, err := src.RecoverCodexHeaders(t.Context(), rejected)
+	if err != nil || headers["Authorization"] != "Bearer new" {
+		t.Fatalf("peer: %v %v", headers, err)
+	}
+	peer.AccountID = "different"
+	if err := writeTokenFile(path, peer); err != nil {
+		t.Fatal(err)
+	}
+	if headers, err := src.RecoverCodexHeaders(t.Context(), rejected); err == nil || headers != nil {
+		t.Fatal("accepted different account")
+	}
+}
+
+func TestCodexStatusExpiredWithRefreshToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.json")
+	now := time.Now()
+	if err := writeTokenFile(path, token{AccessToken: "old", RefreshToken: "secret", Expiry: now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	if err := Status(Config{Type: TypeCodexOAuth, TokenFile: path}, "", "p", &out, now); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "access token expired") || !strings.Contains(out.String(), "refresh token stored") || strings.Contains(out.String(), "secret") {
+		t.Fatal(out.String())
+	}
+}
+
+// Older replicas can still rotate the file without taking the advisory lock.
+func TestCodexTerminalRefreshAdoptsConcurrentReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token.json")
+	old := token{AccountID: "acct", AccessToken: "expired", RefreshToken: "grant", Expiry: time.Now().Add(-time.Hour)}
+	if err := writeTokenFile(path, old); err != nil {
+		t.Fatal(err)
+	}
+	issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := writeTokenFile(path, token{AccountID: "acct", AccessToken: "peer", RefreshToken: "rotated"}); err != nil {
+			t.Error(err)
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		fmt.Fprint(w, `{"error":"invalid_grant"}`)
+	}))
+	defer issuer.Close()
+	src, err := NewSource(Config{Type: TypeCodexOAuth, TokenFile: path, Issuer: issuer.URL}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers, err := src.Headers(t.Context())
+	if err != nil || headers["Authorization"] != "Bearer peer" {
+		t.Fatalf("headers=%v err=%v", headers, err)
 	}
 }

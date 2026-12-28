@@ -231,51 +231,91 @@ func (s *Source) currentToken(ctx context.Context) (token, error) {
 		s.cached = next
 		return next, nil
 	case TypeCodexOAuth:
-		tok, err := s.loadStoredToken()
-		if err != nil {
-			return token{}, err
-		}
-		if s.validForConfig(tok) {
-			s.clearCodexRefreshFailure()
-			s.cached = tok
-			return tok, nil
-		}
-		refreshDigest := sha256.Sum256([]byte(tok.RefreshToken))
-		if s.codexRefreshFailure != "" {
-			if refreshDigest == s.codexRefreshFailureDigest {
-				return token{}, codexReauthError(s.name, s.codexRefreshFailure)
-			}
-			s.clearCodexRefreshFailure()
-		}
-		if tok.RefreshToken == "" {
-			return token{}, fmt.Errorf("auth: no valid OpenAI Codex token for %s; run auth login %s", s.name, s.name)
-		}
-		next, err := s.refreshCodex(ctx, tok)
-		if err != nil {
-			var terminal *codexTerminalRefreshError
-			if errors.As(err, &terminal) {
-				if peer, readErr := s.loadStoredToken(); readErr == nil &&
-					(peer.RefreshToken != tok.RefreshToken || peer.AccessToken != tok.AccessToken) &&
-					s.validForConfig(peer) {
-					s.clearCodexRefreshFailure()
-					s.cached = peer
-					return peer, nil
-				}
-				s.codexRefreshFailure = terminal.message
-				s.codexRefreshFailureDigest = refreshDigest
-				return token{}, codexReauthError(s.name, terminal.message)
-			}
-			return token{}, err
-		}
-		if err := writeTokenFile(s.tokenPath(), next); err != nil {
-			return token{}, err
-		}
-		s.clearCodexRefreshFailure()
-		s.cached = next
-		return next, nil
+		return s.codexToken(ctx, "", "")
 	default:
 		return token{}, fmt.Errorf("auth: unsupported type %q", s.cfg.Type)
 	}
+}
+
+// RecoverCodexHeaders handles an upstream 401. Never replay a request with
+// credentials for a different ChatGPT account.
+func (s *Source) RecoverCodexHeaders(ctx context.Context, rejected map[string]string) (map[string]string, error) {
+	if s == nil || normalizeType(s.cfg.Type) != TypeCodexOAuth || rejected["Authorization"] == "" || rejected["ChatGPT-Account-ID"] == "" {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cached = token{}
+	tok, err := s.codexToken(ctx, rejected["Authorization"], rejected["ChatGPT-Account-ID"])
+	if err != nil {
+		return nil, err
+	}
+	return s.codexHeaders(tok)
+}
+
+func (s *Source) codexToken(ctx context.Context, rejected, account string) (token, error) {
+	tok, err := s.loadStoredToken()
+	if err != nil {
+		return token{}, err
+	}
+	if rejected == "" && s.validForConfig(tok) {
+		s.clearCodexRefreshFailure()
+		s.cached = tok
+		return tok, nil
+	}
+	unlock, err := lockCodexToken(ctx, s.tokenPath())
+	if err != nil {
+		return token{}, err
+	}
+	defer unlock()
+	tok, err = s.loadStoredToken()
+	if err != nil {
+		return token{}, err
+	}
+	if account != "" && tok.AccountID != account {
+		return token{}, errors.New("auth: Codex account changed")
+	}
+	if "Bearer "+tok.AccessToken != rejected && s.validForConfig(tok) {
+		s.clearCodexRefreshFailure()
+		s.cached = tok
+		return tok, nil
+	}
+	refreshDigest := sha256.Sum256([]byte(tok.RefreshToken))
+	if s.codexRefreshFailure != "" {
+		if refreshDigest == s.codexRefreshFailureDigest {
+			return token{}, codexReauthError(s.name, s.codexRefreshFailure)
+		}
+		s.clearCodexRefreshFailure()
+	}
+	if tok.RefreshToken == "" {
+		return token{}, fmt.Errorf("auth: no valid OpenAI Codex token for %s; run auth login %s", s.name, s.name)
+	}
+	next, err := s.refreshCodex(ctx, tok)
+	if err != nil {
+		var terminal *codexTerminalRefreshError
+		if errors.As(err, &terminal) {
+			if peer, readErr := s.loadStoredToken(); readErr == nil &&
+				(peer.RefreshToken != tok.RefreshToken || peer.AccessToken != tok.AccessToken) &&
+				(account == "" || peer.AccountID == account) && "Bearer "+peer.AccessToken != rejected && s.validForConfig(peer) {
+				s.clearCodexRefreshFailure()
+				s.cached = peer
+				return peer, nil
+			}
+			s.codexRefreshFailure = terminal.message
+			s.codexRefreshFailureDigest = refreshDigest
+			return token{}, codexReauthError(s.name, terminal.message)
+		}
+		return token{}, err
+	}
+	if account != "" && next.AccountID != account {
+		return token{}, errors.New("auth: Codex account changed")
+	}
+	if err := writeTokenFile(s.tokenPath(), next); err != nil {
+		return token{}, err
+	}
+	s.clearCodexRefreshFailure()
+	s.cached = next
+	return next, nil
 }
 
 func (s *Source) clearCodexRefreshFailure() {
@@ -645,7 +685,15 @@ func Login(ctx context.Context, cfg Config, opts LoginOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := writeTokenFile(TokenPath(cfg, opts.ConfigDir, opts.Name), tok); err != nil {
+	path := TokenPath(cfg, opts.ConfigDir, opts.Name)
+	if normalizeType(cfg.Type) == TypeCodexOAuth {
+		unlock, err := lockCodexToken(ctx, path)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
+	if err := writeTokenFile(path, tok); err != nil {
 		return err
 	}
 	fmt.Fprintf(rt.stdout, "Stored auth token for %s\n", opts.Name)
@@ -654,6 +702,15 @@ func Login(ctx context.Context, cfg Config, opts LoginOptions) error {
 
 func Logout(cfg Config, configDir, name string) error {
 	path := TokenPath(cfg, configDir, name)
+	if normalizeType(cfg.Type) == TypeCodexOAuth {
+		ctx, cancel := context.WithTimeout(context.Background(), defaultCommandTimeout)
+		defer cancel()
+		unlock, err := lockCodexToken(ctx, path)
+		if err != nil {
+			return err
+		}
+		defer unlock()
+	}
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -678,6 +735,14 @@ func Status(cfg Config, configDir, name string, w io.Writer, now time.Time) erro
 	}
 	if tok.AccessToken == "" {
 		fmt.Fprintf(w, "%s: token file has no access token\n", name)
+		return nil
+	}
+	if normalizeType(cfg.Type) == TypeCodexOAuth && tok.RefreshToken != "" && !tok.Expiry.IsZero() {
+		when := "expires"
+		if !now.Before(tok.Expiry) {
+			when = "expired"
+		}
+		fmt.Fprintf(w, "%s: access token %s at %s (refresh token stored, validity unverified)\n", name, when, tok.Expiry.Format(time.RFC3339))
 		return nil
 	}
 	if tok.Expiry.IsZero() {

@@ -117,6 +117,7 @@ internal/acp             stable ACP v1 DTOs, validation, bounds, and model-facin
 internal/acpclient       one stdio ACP subprocess/remote-session adapter implementing agentsession.Runtime
 internal/acpagent        inbound ACP v1 connection lifecycle and update translation over the shared JSON-RPC peer
 internal/acptool         configured-target selector and launcher; depends on config/agentsession/tools, not acpclient
+internal/filelock        platform advisory locks shared by sessions and Codex token rotation
 internal/session         append-only conversation tree, mutable state, replay, archives, artifacts, and derived human-only evidence catalog
 internal/sessionrec      one canonical raw.ndjson recorder shared by root and delegate sinks
 internal/trajectory      bounded host-owned evaluator stagnation control state

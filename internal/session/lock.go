@@ -8,15 +8,14 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"harness/internal/filelock"
 )
 
 const lockFile = "session.lock"
 
-var (
-	// ErrLocked means another process owns the session's advisory lock.
-	ErrLocked   = errors.New("session is active")
-	errLockHeld = errors.New("session lock held")
-)
+// ErrLocked means another process owns the session's advisory lock.
+var ErrLocked = errors.New("session is active")
 
 // LockedError reports the session and, when available, the process holding it.
 type LockedError struct {
@@ -62,8 +61,8 @@ func ProbeActivity(dir string) (ActivityStatus, error) {
 		return ActivityUnknown, errors.Join(fmt.Errorf("session: inspect opened lock %s: %w", path, statErr), closeErr)
 	}
 
-	lockErr := lockSessionFile(f)
-	if errors.Is(lockErr, errLockHeld) {
+	lockErr := filelock.TryLock(f)
+	if errors.Is(lockErr, filelock.ErrHeld) {
 		if closeErr := f.Close(); closeErr != nil {
 			return ActivityActive, fmt.Errorf("session: close active lock probe %s: %w", path, closeErr)
 		}
@@ -73,7 +72,7 @@ func ProbeActivity(dir string) (ActivityStatus, error) {
 		closeErr := f.Close()
 		return ActivityUnknown, errors.Join(fmt.Errorf("session: probe lock %s: %w", path, lockErr), closeErr)
 	}
-	unlockErr := unlockSessionFile(f)
+	unlockErr := filelock.Unlock(f)
 	closeErr := f.Close()
 	if err := errors.Join(unlockErr, closeErr); err != nil {
 		return ActivityUnknown, fmt.Errorf("session: release lock probe %s: %w", path, err)
@@ -102,10 +101,10 @@ func AcquireLock(dir string) (*Lock, error) {
 	if err != nil {
 		return nil, fmt.Errorf("session: open lock: %w", err)
 	}
-	if err := lockSessionFile(f); err != nil {
+	if err := filelock.TryLock(f); err != nil {
 		pid := lockOwnerPID(f)
 		_ = f.Close()
-		if errors.Is(err, errLockHeld) {
+		if errors.Is(err, filelock.ErrHeld) {
 			return nil, &LockedError{Dir: dir, PID: pid}
 		}
 		return nil, fmt.Errorf("session: lock %s: %w", dir, err)
@@ -157,7 +156,7 @@ func (l *Lock) Close() error {
 	}
 	f := l.file
 	l.file = nil
-	unlockErr := unlockSessionFile(f)
+	unlockErr := filelock.Unlock(f)
 	closeErr := f.Close()
 	return errors.Join(unlockErr, closeErr)
 }

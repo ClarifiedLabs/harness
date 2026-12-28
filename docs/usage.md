@@ -1400,7 +1400,21 @@ OAuth authentication, but retain explicitly configured `api_key` and
 Provider configs accept an optional `auth` block in place of `api_key` /
 `api_key_env`; when `auth` is present, API-key fields are ignored and there is no
 fallback if auth fails. Supported auth shapes include `token_command`, `oauth2`,
-and `codex_oauth`. If a Codex token refresh is rate-limited, the next request
+and `codex_oauth`.
+
+For Codex, `harness-model-proxy auth status openai-codex` reports local access
+token expiry and whether a refresh token is stored. It does not contact OpenAI.
+An expired access token alone does not require a new login. Requests refresh
+within five minutes of expiry. Processes sharing a token file coordinate
+rotation through a persistent sibling `.lock` file on filesystems that support
+advisory locking. Leave that file in place.
+
+If a full-context model stream gets HTTP 401 before any model output, the proxy
+checks for updated credentials for the same ChatGPT account, refreshes if needed,
+and retries once with a changed access token. It never replays partial output
+or a continuation suffix this way.
+
+If a Codex token refresh is rate-limited, the next request
 can retry using the saved credentials. HTTP 401 from the refresh endpoint or
 a recognized rejection of the refresh token (such as `invalid_grant`) requires
 reauthentication. These terminal refresh failures are cached only in the

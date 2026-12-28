@@ -1,6 +1,6 @@
 //go:build windows
 
-package session
+package filelock
 
 import (
 	"errors"
@@ -21,7 +21,7 @@ var (
 	procUnlockFileEx = kernel32.NewProc("UnlockFileEx")
 )
 
-func lockSessionFile(f *os.File) error {
+func TryLock(f *os.File) error {
 	var overlapped syscall.Overlapped
 	r1, _, callErr := procLockFileEx.Call(
 		f.Fd(),
@@ -35,12 +35,12 @@ func lockSessionFile(f *os.File) error {
 		return nil
 	}
 	if errors.Is(callErr, errorLockViolation) {
-		return errLockHeld
+		return ErrHeld
 	}
 	return callErr
 }
 
-func unlockSessionFile(f *os.File) error {
+func Unlock(f *os.File) error {
 	var overlapped syscall.Overlapped
 	r1, _, callErr := procUnlockFileEx.Call(
 		f.Fd(),

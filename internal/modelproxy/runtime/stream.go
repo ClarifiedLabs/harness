@@ -293,6 +293,7 @@ func (h *Runtime) stream(ctx context.Context, req streamRequest, deliver func(st
 		streamRetryServerTools
 		streamRetryMinOutputTokens
 		streamRetryWebSocketReconnect
+		streamRetryCodexAuth
 	)
 	// Install exactly once: compatibility and proxy retries must not reset
 	// the physical attempt sequence namespace inherited by the dialect.
@@ -303,6 +304,7 @@ func (h *Runtime) stream(ctx context.Context, req streamRequest, deliver func(st
 	attemptCtx = withTargetAttemptMetadata(attemptCtx, target, apiType, purpose, req.CallerAttempt)
 	retryMinOutputTokens := 0
 	webSocketConnectionLimitRetried := false
+	codexAuthRetried := false
 	streamAttempt := func(ctx context.Context, request, semanticRequest llm.Request) streamRetry {
 		attemptStart := time.Now()
 		semanticRequest.StoreResponse = request.StoreResponse
@@ -356,6 +358,16 @@ func (h *Runtime) stream(ctx context.Context, req streamRequest, deliver func(st
 				errAttrs = streamErrorLogAttrs(err)
 
 				retryKind := streamRetryNone
+				// A continuation carries only a suffix and cannot move to a new socket.
+				var apiErr *llm.APIError
+				if !sentEvents && !codexAuthRetried && request.PreviousResponseID == "" && errors.As(rawErr, &apiErr) && apiErr.StatusCode == http.StatusUnauthorized {
+					src := h.authSources[target.pc.Name]
+					headers, recoverErr := src.RecoverCodexHeaders(ctx, opts.AuthHeaders)
+					if recoverErr == nil && headers != nil && headers["Authorization"] != opts.AuthHeaders["Authorization"] {
+						opts.AuthHeaders = headers
+						retryKind = streamRetryCodexAuth
+					}
+				}
 				if webSocketConnectionLimit && request.PreviousResponseID == "" && !webSocketConnectionLimitRetried {
 					// This request already carries full context. The Responses provider
 					// closes the expired socket before returning, so one unchanged retry
@@ -490,6 +502,19 @@ func (h *Runtime) stream(ctx context.Context, req streamRequest, deliver func(st
 		case streamRetryMinOutputTokens:
 			attemptRequest.MaxTokens = retryMinOutputTokens
 			semanticRequest.MaxTokens = retryMinOutputTokens
+		case streamRetryCodexAuth:
+			codexAuthRetried = true
+			next, release, err := h.streamProvider(opts, target.baseTargetID, sessionKey, modelproxy.ExecutionFromContext(ctx).Principal)
+			if err != nil {
+				streamErr = err.Error()
+				writeFailure(http.StatusBadRequest, llm.APIErrorStageProviderRuntime, executionErrorFrom(err))
+				return
+			}
+			defer release()
+			provider = next
+			if steerer, ok := provider.(llm.LiveSteerer); ok && attemptRequest.NativeSteering {
+				defer h.registerLiveStream(ctx, target.targetID, sessionKey, steerer)()
+			}
 		case streamRetryWebSocketReconnect:
 			webSocketConnectionLimitRetried = true
 		default:

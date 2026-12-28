@@ -19,6 +19,7 @@ import (
 	"harness/internal/auth"
 	"harness/internal/llm"
 	"harness/internal/llm/factory"
+	"harness/internal/llm/llmtest"
 	"harness/internal/modelproxy"
 	proxyclient "harness/internal/modelproxy/client"
 )
@@ -182,6 +183,56 @@ func TestRemoteCancellationDuringCredentialResolution(t *testing.T) {
 			}
 			if calls.Load() != 0 {
 				t.Fatal("provider constructed after cancellation")
+			}
+		})
+	}
+}
+
+func TestCodexStreamRecoversUnauthorizedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		status      int
+		alwaysFail  bool
+		partial     bool
+		wantRefresh int32
+	}{
+		{"recovered", 401, false, false, 1},
+		{"still unauthorized", 401, true, false, 1},
+		{"forbidden", 403, true, false, 0},
+		{"partial output", 401, true, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var refreshes atomic.Int32
+			issuer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				refreshes.Add(1)
+				fmt.Fprint(w, `{"access_token":"fresh","refresh_token":"rotated","expires_in":3600}`)
+			}))
+			defer issuer.Close()
+			path := filepath.Join(t.TempDir(), "token.json")
+			if err := os.WriteFile(path, []byte(`{"account_id":"acct","access_token":"old","refresh_token":"grant"}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var attempts []string
+			h := newTestHandler(t, "p.json", `{"name":"p","api_type":"responses","models":[{"name":"m"}]}`, Options{New: func(opts factory.Options) (llm.Provider, error) {
+				bearer := opts.AuthHeaders["Authorization"]
+				attempts = append(attempts, bearer)
+				step := llmtest.Step{Stop: llm.StopEndTurn}
+				if tc.partial {
+					step.Events = []llm.StreamEvent{{Kind: llm.EventTextDelta, Text: "partial"}}
+				}
+				if bearer != "Bearer fresh" || tc.alwaysFail {
+					step.Err = &llm.APIError{StatusCode: tc.status, Message: "rejected"}
+				}
+				return llmtest.New("responses", step), nil
+			}})
+			src, err := auth.NewSource(auth.Config{Type: auth.TypeCodexOAuth, TokenFile: path, Issuer: issuer.URL}, auth.Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.authSources["p"] = src
+			err = credentialOperation(t.Context(), h.Runtime.Provider("p:m"), "stream")
+			if (err != nil) != tc.alwaysFail || refreshes.Load() != tc.wantRefresh || len(attempts) != 1+int(tc.wantRefresh) || attempts[0] != "Bearer old" || (len(attempts) == 2 && attempts[1] != "Bearer fresh") {
+				t.Fatalf("attempts=%v refreshes=%d err=%v", attempts, refreshes.Load(), err)
 			}
 		})
 	}
